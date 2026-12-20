@@ -8,6 +8,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
    正常应答与各类失败降级。Worker 消息契约本身由 test.ts 的 [11] 段验证。 */
 const fs = require('fs');
 const Sudoku = require('./solver.js');
+Sudoku.setSeed(0x5EED2026); // 整套 UI 测试可复现（U4 等用到随机出题）
 const script = fs.readFileSync(__dirname + '/ui.js', 'utf8'); // 与 index.html 实际加载的一致
 // 测试里直接访问 solve() 结果的松散字段（final 等），统一解包为 any
 const solveAny = (g) => Sudoku.solve(g);
@@ -71,7 +72,10 @@ const loadUi = () => new Function('document', 'addEventListener', 'alert', 'Sudo
            get stepMode() { return stepMode; }, set stepMode(v) { stepMode = v; },
            moveOpen: (k) => openMoves.has(k),
            toggleExpand: () => $('#bExpand').onclick(),
-           get given() { return given; }, set given(v) { given = v; } };
+           get given() { return given; }, set given(v) { given = v; },
+           get busy() { return busy; }, get askedDiff() { return askedDiff; },
+           get pendingCount() { return pending.size; }, get epoch() { return epoch; },
+           get workerBroken() { return workerBroken; } };
 `)(document, (type, fn) => { if (type === 'keydown')
     keyHandler = fn; }, () => { }, Sudoku);
 const api = loadUi();
@@ -305,25 +309,43 @@ section('U8 Worker 分支：正常应答 / 各类失败降级均不卡死', () =
         ok(cache['#bSolve'].disabled === false, 'W5 求解抛错后按钮恢复可用（回归：卡死）');
         ok(/求解出错/.test(cache['#diag'].innerHTML), 'W5 诊断面板如实报错');
         ok(cache['#tState'].textContent === '求解失败', 'W5 状态标签切到失败态');
-        // W6 取消在途任务：迟到的 Worker 应答按版本丢弃，不覆盖用户界面
-        let late = null;
-        g.Worker = class {
+        // W6 取消在途任务：真正 terminate 旧 Worker、换新实例；即使旧回调被某些实现迟到触发，也按 epoch/pending 丢弃
+        class W6Fake {
             constructor() {
                 this.onmessage = null;
                 this.onerror = null;
+                this.sent = [];
+                this.terminated = false;
             }
-            postMessage(m) { const deliver = () => this.onmessage({ data: { id: m.id, data: Sudoku.solve(m.given) } }); late = deliver; }
+            postMessage(m) { this.sent.push(m); }
+            terminate() { this.terminated = true; }
+        }
+        const w6inst = [];
+        g.Worker = class extends W6Fake {
+            constructor() { super(); w6inst.push(this); }
         };
         const w6 = loadUi();
         w6.given = WIKI.slice();
         w6.doSolve();
+        const old6 = w6inst[0], staleHandler6 = old6.onmessage;
+        const staleId6 = old6.sent[0].id;
         ok(cache['#bSolve'].disabled === true, 'W6 任务在途：求解按钮禁用');
         ok(cache['#bCancel'].hidden === false, 'W6 任务在途：取消按钮可见');
+        ok(cache['#bClr'].disabled === true && cache['#cMode'].disabled === true, 'W6 任务在途：清空棋盘/一步一格开关一并禁用');
         cache['#bCancel'].onclick();
+        ok(old6.terminated === true, 'W6 取消真正终止旧 Worker（不再让它在后台空转占住队列）');
+        ok(w6inst.length === 2 && w6.pendingCount === 0, `W6 取消后重建干净 Worker 并清空 pending（实例 ${w6inst.length}，pending ${w6.pendingCount}）`);
         ok(cache['#bSolve'].disabled === false, 'W6 取消后按钮恢复可用');
         ok(cache['#bCancel'].hidden === true, 'W6 取消后取消按钮隐藏');
-        late();
-        ok(solved(w6) === 0 && /已取消/.test(cache['#diag'].innerHTML), 'W6 迟到应答被丢弃（无步骤、不覆盖取消提示）');
+        ok(w6.busy === false && w6.steps.length === 0, 'W6 取消后不残留忙碌态/半成品步骤');
+        // 取消后立刻重来：新任务交给新 Worker；旧任务的迟到应答（这里绕过已置空的 onmessage 直接调旧处理器）不能清掉新任务的 busy
+        w6.doSolve();
+        const new6 = w6inst[1];
+        ok(w6inst.length === 2 && new6.sent.length === 1 && w6.busy === true && cache['#bSolve'].disabled === true, 'W6 取消后立即重新求解：新任务进入新 Worker，忙碌态正确');
+        staleHandler6 && staleHandler6({ data: { id: staleId6, data: Sudoku.solve(WIKI) } });
+        ok(w6.busy === true && cache['#bSolve'].disabled === true && cache['#bCancel'].hidden === false && w6.steps.length === 0 && w6.pendingCount === 1, `W6 旧任务迟到完成不会解开新任务的忙碌锁（busy=${w6.busy}，按钮禁用=${cache['#bSolve'].disabled}，pending=${w6.pendingCount}）`);
+        new6.onmessage({ data: { id: new6.sent[0].id, data: Sudoku.solve(WIKI) } });
+        ok(w6.busy === false && w6.steps.length > 0 && cache['#bSolve'].disabled === false && w6.pendingCount === 0, `W6 新任务正常完成后才解除忙碌并渲染（${solved(w6)} 步）`);
     }
     finally {
         console.warn = savedWarn;
@@ -338,10 +360,11 @@ section('U9 讲解模式开关：一步一格，且切模式后仍与唯一解�
     u.given = WIKI.slice();
     u.stepMode = false;
     u.doSolve();
-    const fastN = u.steps.length;
-    const fastCells = u.steps.reduce((n, s) => n + (s.kind === 'place' ? s.moves.length : 0), 0);
+    const fastSteps = u.steps.slice();
+    const fastN = fastSteps.length;
+    const fastCells = fastSteps.reduce((n, s) => n + (s.kind === 'place' ? s.moves.length : 0), 0);
     u.stepMode = true;
-    u.doSolve(); // 默认即讲解模式，这里显式设定，不依赖上一段
+    u.doSolve(); // 默认即批量模式，这里显式切到一步一格，不依赖上一段
     const teachN = u.steps.length;
     const onePerStep = u.steps.every(s => s.kind !== 'place' || s.moves.length === 1);
     ok(onePerStep, '讲解模式：每个填数步都只有一格');
@@ -349,6 +372,27 @@ section('U9 讲解模式开关：一步一格，且切模式后仍与唯一解�
     const teachCells = u.steps.reduce((n, s) => n + (s.kind === 'place' ? s.moves.length : 0), 0);
     ok(teachCells === fastCells, `两种模式填格总数一致（${teachCells} / ${fastCells}）`);
     ok(/讲解模式/.test(cache['#diag'].innerHTML), '诊断面板说明当前是讲解模式（一步一格）');
+    // 原始推理序号 round：fast 表里第 i 条被拆成几步，这些步的 round 都等于 i+1
+    ok(fastSteps.every(s => typeof s.round === 'undefined'), 'fast 步骤表不带 round 标注（不改变原有批量展示）');
+    const roundsOk = u.steps.every(s => Number.isInteger(s.round) && s.round >= 1 && s.round <= fastN);
+    ok(roundsOk, 'teach 每一步都带合法的原始推理序号 round');
+    let roundMapBad = 0;
+    for (let i = 0; i < fastN; i++) {
+        const f = fastSteps[i];
+        const expect = f.kind === 'place' ? f.moves.length : 1;
+        const got = u.steps.filter(s => s.round === i + 1).length;
+        if (got !== expect)
+            roundMapBad++;
+        if (u.steps.some(s => s.round === i + 1 && s.tech !== f.tech))
+            roundMapBad++;
+    }
+    ok(roundMapBad === 0, `round 与 fast 步骤一一对应：同一次推理拆出的多格共享序号（异常 ${roundMapBad} 处）`);
+    const splitRounds = new Set(u.steps.filter(s => s.round === 1).map(s => s.moves[0].i));
+    const fastFirst = fastSteps[0];
+    ok(fastFirst.kind === 'place' && fastFirst.moves.length > 1 && splitRounds.size === fastFirst.moves.length, `fast 第 1 步 ${fastFirst.moves.length} 格在 teach 里成为 ${splitRounds.size} 个同序号步骤`);
+    u.goto(1);
+    ok(/第 1 次推理/.test(cache['#rIdx'].textContent) && /class="rnd"[^>]*>第 1 次推理<\/span>/.test(cache['#reason'].innerHTML), `讲解模式理由栏真实渲染「第 N 次推理」徽标（rIdx: "${cache['#rIdx'].textContent}"）`);
+    ok((cache['#steps'].innerHTML.match(/data-round="/g) || []).length === teachN, `步骤条每一步都带 data-round 分组标注（${teachN} 项）`);
     const teachEnd = Array.from(Sudoku.stateAt(WIKI, u.steps, u.steps.length).val).join('');
     u.stepMode = false;
     u.doSolve();
@@ -400,6 +444,136 @@ section('U11 键盘可达性：棋盘语义、roving tabindex、方向键跟随�
     ok(board.children[expect].tabIndex === 0 && board.children[before].tabIndex === -1, 'tabindex 跟随选中');
     ok(board.children[expect].getAttribute('aria-selected') === 'true', 'aria-selected 跟随选中');
     ok(focused[focused.length - 1] === board.children[expect], '焦点跟随选中格');
+});
+section('U12 任务在途保护：禁用粒度开关/清空；忙时切换被忽略；空闲切换才按新粒度重算', () => {
+    const g = globalThis;
+    const savedWorker = g.Worker;
+    class Controlled {
+        constructor() {
+            this.onmessage = null;
+            this.onerror = null;
+            this.sent = [];
+            this.terminated = false;
+        }
+        postMessage(m) { this.sent.push(m); }
+        terminate() { this.terminated = true; }
+    }
+    const inst = [];
+    g.Worker = class extends Controlled {
+        constructor() { super(); inst.push(this); }
+    };
+    try {
+        const u = freshUi();
+        u.given = WIKI.slice();
+        u.stepMode = false;
+        u.doSolve();
+        ok(u.busy && cache['#cMode'].disabled === true && cache['#bClr'].disabled === true && cache['#cMode'].checked === false, '任务在途：一步一格开关、清空棋盘均禁用');
+        // 程序化绕过 disabled 直接触发 onchange：也应被忽略，不改变模式、不重发任务
+        const c = cache['#cMode'];
+        c.checked = true;
+        c.onchange({ target: c });
+        ok(u.stepMode === false && cache['#cMode'].checked === false && inst[0].sent.length === 1 && inst[0].sent[0].mode === 'fast', '在途时切换「一步一格」被忽略：仍只有 1 个 fast 任务，勾选状态回弹');
+        cache['#bClr'].onclick();
+        ok(u.busy === true && u.pendingCount === 1 && u.given.filter(Boolean).length === 30 && /求解中/.test(cache['#tState'].textContent), '在途时清空棋盘被拒绝：盘面、状态标签、pending 都不变（不再出现「已清空却还在忙」）');
+        const m1 = inst[0].sent[0];
+        inst[0].onmessage({ data: { id: m1.id, data: Sudoku.solve(m1.given, { mode: m1.mode }) } });
+        ok(u.busy === false && cache['#cMode'].disabled === false && cache['#bClr'].disabled === false && cache['#bSolve'].disabled === false, '任务完成后开关与按钮恢复可用');
+        ok(u.stepMode === false && u.steps.some(s => s.kind === 'place' && s.moves.length > 1) && u.steps.every(s => typeof s.round === 'undefined'), '返回并展示的是与当前模式一致的 fast 批量步骤（无错配、无 round 标注）');
+        // 空闲后真正切换 → 立刻用新粒度重算
+        c.checked = true;
+        c.onchange({ target: c });
+        ok(u.stepMode === true && u.busy === true && inst[0].sent.length === 2 && inst[0].sent[1].mode === 'teach' && u.cur === 0, '空闲时勾选「一步一格」：立即按 teach 模式重算并回到开头');
+        const m2 = inst[0].sent[1];
+        inst[0].onmessage({ data: { id: m2.id, data: Sudoku.solve(m2.given, { mode: m2.mode }) } });
+        ok(u.busy === false && u.steps.length > 0 && u.steps.every(s => s.kind !== 'place' || s.moves.length === 1) && u.steps.every(s => typeof s.round === 'number'), `重算结果是带原始推理序号的 teach 一步一格（${u.steps.length} 步）`);
+        ok(/讲解模式/.test(cache['#diag'].innerHTML) && /第 N 次推理/.test(cache['#diag'].innerHTML), '诊断面板说明一步一格与「第 N 次推理」徽标');
+    }
+    finally {
+        if (savedWorker === undefined)
+            delete g.Worker;
+        else
+            g.Worker = savedWorker;
+    }
+});
+section('U13 键盘：原生控件保留 Enter/空格的激活行为；棋盘快捷键只在非交互目标生效', () => {
+    const u = freshUi();
+    ok(/随机出题/.test(cache['#diag'].innerHTML) && !/「随机题」/.test(cache['#diag'].innerHTML), '首屏提示指向真实存在的「随机出题」按钮');
+    u.given = WIKI.slice();
+    u.stepMode = false;
+    u.doSolve();
+    let prevented = 0;
+    const ev = (key, target, extra) => Object.assign({ key, target, preventDefault() { prevented++; } }, extra || {});
+    const cur0 = u.cur;
+    const btn = { tagName: 'BUTTON', closest: (s) => ({}) };
+    keyHandler(ev('Enter', btn));
+    ok(u.cur === cur0 && prevented === 0, '焦点在按钮上按 Enter：不拦截、不前进（交给浏览器原生 click）');
+    keyHandler(ev(' ', { tagName: 'BUTTON', closest: (s) => ({}) }));
+    ok(u.cur === cur0 && prevented === 0 && cache['#bPlay'].textContent !== '⏸ 暂停', '焦点在按钮上按空格：不触发自动播放、不 preventDefault');
+    keyHandler(ev('Enter', { tagName: 'SUMMARY', closest: (s) => ({}) }));
+    ok(u.cur === cur0 && prevented === 0, '焦点在 <summary> 上按 Enter：不拦截（保留原生展开/收起）');
+    keyHandler(ev(' ', { tagName: 'SUMMARY', closest: (s) => ({}) }));
+    ok(u.cur === cur0 && prevented === 0 && cache['#bPlay'].textContent !== '⏸ 暂停', '焦点在 <summary> 上按空格：不触发自动播放');
+    const inner = { tagName: 'SPAN', closest: (s) => /button/.test(s) ? {} : null };
+    keyHandler(ev('Enter', inner));
+    ok(u.cur === cur0 && prevented === 0, '按钮内部子元素冒泡上来的 Enter 同样放行（closest 命中）');
+    const before = u.sel;
+    keyHandler(ev(' ', { tagName: 'INPUT' }));
+    ok(u.cur === cur0 && prevented === 0 && u.sel === before, '复选框/滑杆等 INPUT 控件：空格、方向键等交还原生行为');
+    keyHandler(ev('Enter', { tagName: 'DIV' }));
+    ok(u.cur === cur0 + 1 && prevented === 1, '棋盘/普通区域按 Enter：仍然前进一步并 preventDefault');
+    keyHandler(ev('Enter', { tagName: 'DIV' }, { isComposing: true }));
+    ok(u.cur === cur0 + 1 && prevented === 1, '输入法组字中的 Enter 不触发快捷键');
+});
+section('U14 资源版本：index.html 两个脚本同一版本；ui.js 把自身 ?v= 传给 Worker', () => {
+    const html = fs.readFileSync(__dirname + '/../index.html', 'utf8');
+    const vm = /dist\/solver\.js\?v=([^"']+)/.exec(html), um = /dist\/ui\.js\?v=([^"']+)/.exec(html);
+    ok(!!vm && !!um && vm[1] === um[1], `index.html 的 solver.js / ui.js 使用同一个版本号（${vm ? vm[1] : '缺失'} / ${um ? um[1] : '缺失'}）`);
+    ok(!/new Worker\(['"]dist\/worker\.js['"]\)/.test(script), 'ui.js 不再硬编码无版本号的 dist/worker.js');
+    const g = globalThis;
+    const savedWorker = g.Worker, urls = [];
+    g.Worker = class {
+        constructor(url) {
+            this.onmessage = null;
+            this.onerror = null;
+            urls.push(url);
+        }
+        postMessage() { }
+        terminate() { }
+    };
+    const doc = document;
+    doc.currentScript = { src: 'https://example.test/sudoku/dist/ui.js?v=9' };
+    try {
+        freshUi();
+    }
+    finally {
+        delete doc.currentScript;
+        if (savedWorker === undefined)
+            delete g.Worker;
+        else
+            g.Worker = savedWorker;
+    }
+    ok(urls.length === 1 && urls[0] === 'dist/worker.js?v=9', `ui.js?v=9 创建 Worker 时透传版本：${urls[0] || '未创建'}`);
+});
+section('U15 折叠状态生命周期：展开状态不跨题残留，收起只影响当前步', () => {
+    const u = freshUi();
+    u.given = WIKI.slice();
+    u.stepMode = false;
+    u.doSolve();
+    const bi = u.steps.findIndex(s => s.kind === 'place' && s.moves.length > 1);
+    const n = bi >= 0 ? u.steps[bi].moves.length : 0;
+    u.goto(bi + 1);
+    u.toggleExpand();
+    ok(n > 1 && u.moveOpen(`${bi}:0`) && u.moveOpen(`${bi}:${n - 1}`), `第一步题内展开全部批量格（${n} 格）并记入 openMoves`);
+    const next = Sudoku.generatePuzzle(34);
+    u.given = next;
+    u.doSolve();
+    ok(u.steps.length > 0 && !u.moveOpen(`${bi}:0`) && !u.moveOpen(`${bi}:${n - 1}`), '换题重新求解后旧题的折叠键被清空，不会把旧展开状态套到新题相同步号上');
+    const bi2 = u.steps.findIndex(s => s.kind === 'place' && s.moves.length > 1);
+    if (bi2 >= 0) {
+        u.goto(bi2 + 1);
+        const html = cache['#reason'].innerHTML;
+        ok((html.match(/<details[^>]*\bopen\b/g) || []).length === 1, '新题批量步恢复默认：只展开第一条逐格理由');
+    }
 });
 console.log(`\n========== UI 测试 通过 ${pass} / 失败 ${fail} ==========`);
 process.exit(fail ? 1 : 0);

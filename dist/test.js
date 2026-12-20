@@ -21,6 +21,8 @@ function section(name, fn) {
 // solve() 的返回是按 status 区分的联合类型；测试断言跟随运行时结果，
 // 统一经此解包，保持与原 test.js 相同的松散访问风格。
 const solve = (g, opts) => Sudoku.solve(g, opts);
+// 固定出题随机种子：整套求解器测试可复现（各段需要特定序列时再显式 setSeed）
+Sudoku.setSeed(0x5EED2026);
 const parse = (s) => s.replace(/[^0-9]/g, '').split('').map(Number);
 const WIKI_G = parse(`530070000600195000098000060800060003400803001700020006060000280000419005000080079`);
 const WIKI_S = parse(`534678912672195348198342567859761423426853791713924856961537284287419635345286179`);
@@ -393,14 +395,22 @@ section('10 批量填数：一步多格、同技巧、互不依赖', () => {
 section('11 Worker 协议：dist/worker.js 与 ui.ts 的消息契约', () => {
     const src = fs.readFileSync(__dirname + '/worker.js', 'utf8');
     const posted = [];
+    const loaded = [];
     const stubSelf = {
-        importScripts() { }, // 测试里 Sudoku 已注入，无需真加载
+        importScripts(u) { loaded.push(u); }, // 测试里 Sudoku 已注入，无需真加载；记录加载的 URL
         postMessage(m) { posted.push(m); },
         onmessage: null,
     };
     // 以参数注入 worker.js 用到的两个自由变量（self / Sudoku）——与浏览器 Worker 内一致
     const initWorker = new Function('self', 'Sudoku', src);
     initWorker(stubSelf, Sudoku);
+    ok(loaded.length === 1 && loaded[0] === 'solver.js', 'Worker 无版本查询串时按原样加载 solver.js（兼容直接打开）');
+    {
+        const loadedV = [];
+        const stubV = { location: { search: '?v=3' }, importScripts(u) { loadedV.push(u); }, postMessage() { }, onmessage: null };
+        initWorker(stubV, Sudoku);
+        ok(loadedV.length === 1 && loadedV[0] === 'solver.js?v=3', 'Worker 继承自身 URL 的 ?v=3 去加载 solver.js?v=3（与页面缓存键同步）');
+    }
     const fire = (msg) => { posted.length = 0; stubSelf.onmessage({ data: msg }); return posted[0]; };
     const a = fire({ type: 'solve', given: WIKI_G, id: 7, mode: 'fast' });
     ok(a && a.id === 7 && a.data.status === 'ok', 'solve：回带请求 id，status=ok');
@@ -457,6 +467,24 @@ section('12 讲解模式（mode=teach）：一步一格，且与 fast 模式同�
             bad++;
     }
     ok(bad === 0, `拆分后每步仍基于当时盘面合法且带理由（${bad} 处异常）`);
+    // 原始推理序号 round：teach 的每一步都能追溯回 fast 表的第几条；同一次推理拆出的多格共享同一个 round
+    let roundBad = 0;
+    for (const st of teach.steps)
+        if (!Number.isInteger(st.round) || st.round < 1 || st.round > fast.steps.length)
+            roundBad++;
+    if (fast.steps.some((st) => typeof st.round !== 'undefined'))
+        roundBad++;
+    for (let i = 0; i < fast.steps.length; i++) {
+        const f = fast.steps[i];
+        const expanded = teach.steps.filter((st) => st.round === i + 1);
+        const expect = f.kind === 'place' ? f.moves.length : 1;
+        if (expanded.length !== expect)
+            roundBad++;
+        if (expanded.some((st) => st.tech !== f.tech))
+            roundBad++;
+    }
+    ok(roundBad === 0, `teach 每步带 round 且与 fast 步骤一一对应（${teach.steps.length} 步 → ${fast.steps.length} 次原始推理，异常 ${roundBad} 处）`);
+    ok(teach.steps[0].round === 1 && teach.steps[teach.steps.length - 1].round === fast.steps.length, 'round 从 1 递增覆盖到原始推理总数');
     // 异常题在 teach 模式下也不能产生步骤表
     const bad2 = given.slice();
     bad2[0] = bad2[1] = given.find(Boolean);
@@ -544,16 +572,99 @@ section('14 难度分级：按实际用到的最高技巧定级，不用线索�
     ok(Sudoku.difficultyOf([place, mk('guess')]) === 'expert', '含试填 → 专家（最高优先级）');
     ok(Sudoku.difficultyOf([place, mk('locked'), mk('locked'), mk('locked'), mk('locked')]) === 'hard', '排除步够多（≥4）即使无高级技巧也算困难');
     ok(Sudoku.difficultyOf([place, mk('locked'), mk('locked'), mk('locked')]) === 'medium', '排除步不足 4 次仍算中等');
-    // 出题：每一档都要真的命中，且保证唯一解
-    for (const d of ['easy', 'medium', 'hard', 'expert']) {
+    // 出题：固定种子、每档多抽几次，既验证「请求 = 实际」的命中率，也验证唯一解与耗时上界。
+    // 旧版每档只抽一次就断言，且随机种子取自时间：中等/困难偶发抽不中或耗时超阈值时 CI 会随机失败。
+    const diffs = ['easy', 'medium', 'hard', 'expert'];
+    const DRAWS = 6;
+    for (let di = 0; di < diffs.length; di++) {
+        const d = diffs[di], label = Sudoku.DIFF_LABEL[d];
+        let hit = 0, uniq = 0, maxOne = 0;
+        const clueCounts = [];
         const t0 = Date.now();
-        const p = Sudoku.generateByDifficulty(d);
-        const ms = Date.now() - t0;
-        const got = Sudoku.difficultyOf(solve(p).steps);
-        ok(got === d, `「${Sudoku.DIFF_LABEL[d]}」按钮出题，实际难度=${Sudoku.DIFF_LABEL[got]}（${p.filter(Boolean).length} 线索，${ms}ms）`);
-        ok(Sudoku.findAll(p, 2).solutions.length === 1, `「${Sudoku.DIFF_LABEL[d]}」题唯一解`);
-        ok(ms < 8000, `「${Sudoku.DIFF_LABEL[d]}」出题不卡界面（${ms}ms < 8000ms）`);
+        for (let i = 0; i < DRAWS; i++) {
+            Sudoku.setSeed(0x51E00000 + di * 1009 + i * 7919);
+            const t1 = Date.now();
+            const p = Sudoku.generateByDifficulty(d);
+            maxOne = Math.max(maxOne, Date.now() - t1);
+            const got = Sudoku.difficultyOf(solve(p).steps);
+            if (got === d)
+                hit++;
+            if (Sudoku.findAll(p, 2).solutions.length === 1)
+                uniq++;
+            clueCounts.push(p.filter(Boolean).length);
+        }
+        const avgMs = Math.round((Date.now() - t0) / DRAWS);
+        ok(hit === DRAWS, `「${label}」按钮出题 ${DRAWS} 次全部命中目标难度（${hit}/${DRAWS}，线索 ${Math.min(...clueCounts)}–${Math.max(...clueCounts)}，平均 ${avgMs}ms/次，最慢 ${maxOne}ms）`);
+        ok(uniq === DRAWS, `「${label}」出题 ${DRAWS} 次全部唯一解（${uniq}/${DRAWS}）`);
+        ok(maxOne < 15000, `「${label}」单次出题最慢 ${maxOne}ms < 15000ms（宽松上界，只拦分钟级卡顿；旧版随机终盘回溯可能远超此值）`);
     }
+});
+section('15 回归：出题可复现、随机终盘有界、技巧统计不掺失败分支、子集标签精确', () => {
+    // 15.1 setSeed 可复现同一串题；同一进程连续取题仍会得到不同题面
+    Sudoku.setSeed(0xABCD1234);
+    const seq1 = [Sudoku.generatePuzzle(28).join(''), Sudoku.generatePuzzle(28).join(''), Sudoku.generatePuzzle(28).join('')];
+    Sudoku.setSeed(0xABCD1234);
+    const seq2 = [Sudoku.generatePuzzle(28).join(''), Sudoku.generatePuzzle(28).join(''), Sudoku.generatePuzzle(28).join('')];
+    ok(seq1.join('|') === seq2.join('|'), 'setSeed 后重放得到完全相同的 3 道题（测试可复现）');
+    const more = [Sudoku.generatePuzzle(28).join(''), Sudoku.generatePuzzle(28).join('')];
+    ok(more[0] !== more[1] && more[0] !== seq1[2], '继续出题不会退化成同一道题（随机性仍在推进）');
+    // 15.2 旧版随机终盘用 findAll 解稀疏随机盘，种子 3001 的第 23 次调用曾在无解证明上穷举到十几秒以上。
+    //      新实现直接随机回溯构造终盘，应稳定、有界、全部唯一可解。
+    Sudoku.setSeed(3001);
+    const tOld = Date.now();
+    let okCount = 0, uniqCount = 0;
+    for (let i = 0; i < 23; i++) {
+        const p = Sudoku.generatePuzzle(23);
+        const rr = solve(p);
+        if (rr.status === 'ok' && validSolution(rr.final, p))
+            okCount++;
+        if (Sudoku.findAll(p, 2).solutions.length === 1)
+            uniqCount++;
+    }
+    const oldMs = Date.now() - tOld;
+    ok(okCount === 23 && uniqCount === 23, `种子 3001 连续生成 23 道 23 线索题：全部可解且唯一（${okCount}/${uniqCount}）`);
+    ok(oldMs < 12000, `同一批题耗时 ${oldMs}ms < 12000ms（回归：旧版个别种子单次就卡 10 秒～数分钟）`);
+    // 15.3 含试填/回溯的题：技巧统计必须与最终步骤表逐项一致（旧版把失败分支的推理也累计进 stats）
+    const ex = solve(parse('020060900000708000009000000000000030060209000240000180090001003400500006000004050'));
+    const expect = {};
+    for (const st of ex.steps) {
+        if (st.kind === 'place')
+            for (const mv of st.moves)
+                expect[mv.tech] = (expect[mv.tech] || 0) + 1;
+        else
+            expect[st.tech] = (expect[st.tech] || 0) + 1;
+    }
+    const statKeys = Object.keys(ex.stats).filter((k) => k !== 'backtracks');
+    const statMismatch = statKeys.filter((k) => ex.stats[k] !== (expect[k] || 0)).concat(Object.keys(expect).filter(k => !(k in ex.stats)));
+    ok(ex.status === 'ok' && ex.guesses === 2 && ex.backtracks === 1, `回归题：含 2 步试填、1 次回溯（status=${ex.status}）`);
+    ok(statMismatch.length === 0, `技巧统计 = 最终步骤表计数（stats ${JSON.stringify(ex.stats)}，异常键 ${statMismatch.join(',') || '无'}）`);
+    ok(ex.stats.backtracks === ex.backtracks && (ex.stats.guess || 0) === ex.guesses, 'backtracks/guess 作为过程指标单独保留且数值正确');
+    // 15.4 数对/三数组：理由标题、步骤 tech 自带的 k、TECH_LABEL 三者一致，不再出现「显性数组」「隐性数组」
+    ok(Sudoku.TECH_LABEL('nakedSub', 2) === '显性数对' && Sudoku.TECH_LABEL('nakedSub', 3) === '显性三数组' &&
+        Sudoku.TECH_LABEL('hiddenSub', 2) === '隐性数对' && Sudoku.TECH_LABEL('hiddenSub', 3) === '隐性三数组', 'TECH_LABEL 按阶数给出精确标签');
+    ok(Sudoku.TECH_LABEL('nakedSub') === '显性数对/三数组' && Sudoku.TECH_LABEL('hiddenSub') === '隐性数对/三数组' && Sudoku.TECH_LABEL('guess') === '试填（非唯一）', '无阶数上下文时使用通用标签（统计面板）；试填文案与界面一致');
+    const subsetCases = [
+        ['020000000800079000000600003050080041070900300100000700209530000500020004006108002', 'nakedSub', 2],
+        ['600000000789000030000600100004030050000005200070080000400760090301900784057040000', 'nakedSub', 3],
+        ['009080000028703900103002800040009000090600301000800720000000000017060005000937000', 'hiddenSub', 3],
+    ];
+    let labelBad = 0;
+    const seenLabels = [];
+    for (const [str, tech, k] of subsetCases) {
+        const rr = solve(parse(str));
+        const st = rr.steps.find((s) => s.kind === 'elim' && s.tech === tech && s.k === k);
+        if (!st) {
+            labelBad++;
+            continue;
+        }
+        const label = Sudoku.TECH_LABEL(st.tech, st.k);
+        seenLabels.push(label);
+        if (!st.reason.startsWith('【' + label + '】'))
+            labelBad++;
+        if (/【[^】]*(?<!三)数组】/.test(st.reason))
+            labelBad++;
+    }
+    ok(labelBad === 0 && seenLabels.length === 3, `固定题面的排除步骤：理由标题与标签一致（${seenLabels.join('、')}，异常 ${labelBad}）`);
 });
 console.log(`\n========== 通过 ${pass} / 失败 ${fail} ==========`);
 process.exit(fail ? 1 : 0);

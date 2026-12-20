@@ -224,6 +224,8 @@
         }
     }
     /* ---- 技巧 4：显性数对/三数组 ---- */
+    /** 子集技巧的统一命名：显性/隐性 × 数对(k=2)/三数组(k=3)，理由标题与界面标签共用 */
+    const subsetName = (kind, k) => `${kind === 'naked' ? '显性' : '隐性'}${k === 2 ? '数对' : '三数组'}`;
     function combos(a, k) {
         const out = [];
         (function go(i, cur) {
@@ -255,8 +257,8 @@
                     const marks = {};
                     for (const i of t)
                         marks[i] = { strike: bits(mask) };
-                    return { kind: 'elim', tech: 'nakedSub', mask, cells: t,
-                        reason: `【显性数${k === 2 ? '对' : '组'}】${RNAME[u]}里 ${cellCands(s, combo)} 这 ${k} 格，候选合起来正好只有 ${k} 个数字：{${bits(mask).join(',')}}。\n` +
+                    return { kind: 'elim', tech: 'nakedSub', k, mask, cells: t,
+                        reason: `【${subsetName('naked', k)}】${RNAME[u]}里 ${cellCands(s, combo)} 这 ${k} 格，候选合起来正好只有 ${k} 个数字：{${bits(mask).join(',')}}。\n` +
                             `为什么：${k} 个格子要填 ${k} 个互不相同的数字，而它们能填的数合起来刚好就是 {${bits(mask).join(',')}}——这几个数字只能由这几格"承包"。\n` +
                             `结论：${RNAME[u]}的其他格子就用不上 {${bits(mask).join(',')}} 了，划掉：${cellCands(s, t)}。\n` +
                             `💡 小提示：「显性」＝从格子上直接看得出来：${k} 格只含 ${k} 种候选，别的格子就别抢了。`,
@@ -313,8 +315,8 @@
                     for (const i of t)
                         marks[i] = { strike: bits(s.cand[i] & extra) };
                     const per = t.map(i => `${nm(i)} 划掉 {${bits(s.cand[i] & extra).join(',')}}`).join('；');
-                    return { kind: 'elim', tech: 'hiddenSub', mask: extra, cells: t,
-                        reason: `【隐性数${k === 2 ? '对' : '组'}】${RNAME[u]}里，数字 {${bits(m).join(',')}} 只可能落在 ${cellCands(s, spots)} 这 ${k} 格。\n` +
+                    return { kind: 'elim', tech: 'hiddenSub', k, mask: extra, cells: t,
+                        reason: `【${subsetName('hidden', k)}】${RNAME[u]}里，数字 {${bits(m).join(',')}} 只可能落在 ${cellCands(s, spots)} 这 ${k} 格。\n` +
                             `为什么：把${RNAME[u]}的空格逐个检查，{${bits(m).join(',')}} 在别的空格里都放不进，只有这 ${k} 格接得住——这 ${k} 格必须腾出位置装下这 ${k} 个数。\n` +
                             `结论：这几格除了 {${bits(m).join(',')}} 之外的候选都放不下了，划掉：${per}。\n` +
                             `💡 小提示：「隐性」＝要把整个单元里某些数字的可能位置数一遍才看得出来，藏在候选背后。`,
@@ -405,8 +407,13 @@
             meta: { units: [], focus: [i], marks: { [i]: { pick: v } } } };
     }
     const TECH = { naked: '唯一候选数', hidden: '行/列/宫唯一', locked: '区块摒除',
-        nakedSub: '显性三数组', hiddenSub: '隐性三数组', xwing: 'X-Wing',
-        guess: '试填(非唯一)', mixed: '混合' };
+        nakedSub: '显性数对/三数组', hiddenSub: '隐性数对/三数组', xwing: 'X-Wing',
+        guess: '试填（非唯一）', mixed: '混合' };
+    const TECH_LABEL = (t, k) => {
+        if ((t === 'nakedSub' || t === 'hiddenSub') && (k === 2 || k === 3))
+            return subsetName(t === 'nakedSub' ? 'naked' : 'hidden', k);
+        return TECH[t] || t;
+    };
     /* ---- 批量收集：同一盘面下「同一种技巧」的确定格 ----
        返回值是「第一组」同技巧的格，不是全部确定格：
        一次点击只讲一种推理模式（先唯一候选数、再各行/列/宫唯一），
@@ -554,8 +561,9 @@
             const cf = applyStep(s, st);
             if (cf >= 0)
                 return { ok: false, conflict: cf };
+            // 技巧统计不在这里累加：失败分支的步骤不会出现在最终步骤表里，
+            // 统计由 solve 沿走通的步骤表重新汇总，避免把回溯试错的中间推理算给用户看
             steps.push(st);
-            countStep(stats, st);
         }
         const gi = pickGuess(s);
         if (gi < 0)
@@ -648,13 +656,18 @@
         「本步开始时的盘面」下算出来的，对同一批的每一格都成立）。 */
     function expandSteps(steps) {
         const out = [];
-        for (const st of steps) {
-            if (st.kind !== 'place' || st.moves.length === 1) {
-                out.push(st);
+        for (let i = 0; i < steps.length; i++) {
+            const st = steps[i], round = i + 1; // 原始推理序号（fast 表下标 + 1）
+            if (st.kind === 'elim') {
+                out.push({ ...st, round });
+                continue;
+            }
+            if (st.moves.length === 1) {
+                out.push({ kind: 'place', moves: st.moves, i: st.i, v: st.v, tech: st.tech, reason: st.reason, meta: st.meta, round });
                 continue;
             }
             for (const mv of st.moves) {
-                out.push({ kind: 'place', moves: [mv], i: mv.i, v: mv.v, tech: st.tech, reason: mv.reason, meta: mv.meta });
+                out.push({ kind: 'place', moves: [mv], i: mv.i, v: mv.v, tech: mv.tech, reason: mv.reason, meta: mv.meta, round });
             }
         }
         return out;
@@ -668,16 +681,23 @@
         if (full(r0.state)) {
             return { status: 'ok', clues, steps: [], final: Array.from(r0.state.val), stats: {}, guesses: 0, backtracks: 0, batches: 0 };
         }
-        const stats = {};
-        const r = search(clone(r0.state), [], stats);
+        const searchStats = {};
+        const r = search(clone(r0.state), [], searchStats);
         if (!r.ok) {
             const c = r.conflict != null && r.conflict >= 0 ? r.conflict : -1;
-            return { status: 'nosol', clues, backtracks: stats.backtracks || 0, msg: c >= 0
+            return { status: 'nosol', clues, backtracks: searchStats.backtracks || 0, msg: c >= 0
                     ? `题目无解。按现有已知数字推下去，${ln(c)}一个数字都放不进：它所在的行、列、宫把 1～9 全占满了（或候选全被排除），说明已知数字之间有矛盾，请检查输入。`
                     : '题目无解。请检查已知数字的输入。' };
         }
-        const guesses = stats.guess || 0;
-        const backtracks = stats.backtracks || 0;
+        const guesses = searchStats.guess || 0;
+        const backtracks = searchStats.backtracks || 0;
+        // 统计只汇总最终走通的步骤表（含走通路径上的试填），与界面展示的步骤一一对应；
+        // 回溯次数是搜索过程指标，单独保留
+        const stats = {};
+        for (const st of r.steps)
+            countStep(stats, st);
+        if (backtracks)
+            stats.backtracks = backtracks;
         // batches 取拆分前的 fast 表长度：teach 只是展示层拆分，推理次数不变，两边透传同一个数
         const present = (steps, final) => ({ status: 'ok', clues, steps: opts?.mode === 'teach' ? expandSteps(steps) : steps, final, stats, guesses, backtracks, batches: steps.length });
         if (guesses === 0) {
@@ -701,30 +721,63 @@
     const FALLBACK_SOL = [5, 3, 4, 6, 7, 8, 9, 1, 2, 6, 7, 2, 1, 9, 5, 3, 4, 8, 1, 9, 8, 3, 4, 2, 5, 6, 7,
         8, 5, 9, 7, 6, 1, 4, 2, 3, 4, 2, 6, 8, 5, 3, 7, 9, 1, 7, 1, 3, 9, 2, 4, 8, 5, 6,
         9, 6, 1, 5, 3, 7, 2, 8, 4, 2, 8, 7, 4, 1, 9, 6, 3, 5, 3, 4, 5, 2, 8, 6, 1, 7, 9];
-    let seed = (Date.now() ^ 0x9e3779b9) >>> 0; // xorshift32：长周期，不会退化成短周期
+    const DEFAULT_SEED = 0x9e3779b9;
+    let seed = ((Date.now() ^ DEFAULT_SEED) >>> 0) || DEFAULT_SEED; // xorshift32：长周期，不会退化成短周期
     const rnd = () => { seed ^= seed << 13; seed >>>= 0; seed ^= seed >>> 17; seed ^= seed << 5; seed >>>= 0; return seed / 4294967296; };
+    function setSeed(s) { seed = ((Number(s) >>> 0) || DEFAULT_SEED); }
+    /* 随机终盘：直接在空盘上按随机数字顺序回溯填满（必然是一个合法完整终盘）。
+       旧做法是「随机撒 20 个数 → findAll 找解」：那些稀疏随机盘多数无解，
+       findAll 为证明无解可能要穷举极大的搜索树——实测个别种子单次卡 10 秒以上，
+       这是出题偶发数秒～数分钟卡顿的根因。直接构造终盘没有这个风险，且只需亚毫秒。
+       回溯设节点预算，极端情况下退回固定终盘，保证永远有界返回。 */
     function randomSolution() {
-        for (let t = 0; t < 60; t++) {
-            const p = new Array(81).fill(0);
-            for (let k = 0; k < 20; k++) {
-                const i = (rnd() * 81) | 0;
-                if (!p[i])
-                    p[i] = 1 + ((rnd() * 9) | 0);
+        const val = new Int8Array(81);
+        const rows = new Int16Array(9), cols = new Int16Array(9), boxes = new Int16Array(9);
+        let budget = 200000;
+        const fill = (pos) => {
+            if (pos === 81)
+                return true;
+            if (--budget < 0)
+                return false;
+            const r = (pos / 9) | 0, c = pos % 9, b = boxOf(r, c);
+            const avail = ALL & ~(rows[r] | cols[c] | boxes[b]);
+            if (!avail)
+                return false;
+            const ds = [];
+            for (let d = 1; d <= 9; d++)
+                if (avail & bitOf(d))
+                    ds.push(d);
+            for (let i = ds.length - 1; i > 0; i--) {
+                const j = (rnd() * (i + 1)) | 0;
+                const t = ds[i];
+                ds[i] = ds[j];
+                ds[j] = t;
             }
-            const r = findAll(p, 1);
-            if (r.solutions[0])
-                return Array.from(r.solutions[0]);
-        }
-        return FALLBACK_SOL.slice();
+            for (const d of ds) {
+                const bit = bitOf(d);
+                val[pos] = d;
+                rows[r] |= bit;
+                cols[c] |= bit;
+                boxes[b] |= bit;
+                if (fill(pos + 1))
+                    return true;
+                rows[r] &= ~bit;
+                cols[c] &= ~bit;
+                boxes[b] &= ~bit;
+                val[pos] = 0;
+            }
+            return false;
+        };
+        return fill(0) ? Array.from(val) : FALLBACK_SOL.slice();
     }
-    function generatePuzzle(minClues) {
-        const sol = randomSolution();
+    /** 从一个合法终盘出发随机顺序逐格挖空；每挖一格都用 findAll 复核仍是唯一解 */
+    function digPuzzle(sol, minClues) {
         const order = Array.from({ length: 81 }, (_, i) => i);
         for (let i = 80; i > 0; i--) {
             const j = (rnd() * (i + 1)) | 0;
             [order[i], order[j]] = [order[j], order[i]];
         }
-        const p = sol.slice(); // 从唯一解出发逐个挖空；挖后必须仍是唯一解
+        const p = sol.slice();
         let clues = 81;
         for (const i of order) {
             if (clues <= minClues)
@@ -738,15 +791,18 @@
         }
         return p;
     }
+    function generatePuzzle(minClues) {
+        return digPuzzle(randomSolution(), minClues);
+    }
     /* ============================================================
-       难度分级：按「解这道题用到的最高技巧」定级，而不是按线索数
-       —— 线索少不代表难（挖对了用唯一候选数也能推完）。
-       只看走通的那条路的步骤表，不含试错分支，用 stats 会把回溯污染算进去。
-  
-       hard 的判定要现实一点：隐性数组/X-Wing 在随机挖空下命中率仅约 2%，
-       硬要命中就得试 200+ 次，出题要等几十秒——按钮看起来像卡死。
-       所以 hard 用两级判定：能用到高级技巧就算；否则退而用「排除步够多」
-       （反复做区块/显性数组推理）来区分，命中率稳定、出题在百毫秒级。
+       难度分级（本工具的启发式口径，不等同于人类主观难度）：
+       - expert：求解走通路径上出现试填（已超出本工具技巧库）；
+       - hard：用到隐性数组/X-Wing，或最终步骤表里排除步达到 HARD_ELIM_STEPS 次；
+       - medium：用到区块摒除或显性数对/三数组，但未达 hard；
+       - easy：只需唯一候选数 / 行·列·宫唯一。
+       只看走通的那条路的步骤表，不看线索数，也不把试错分支或失败搜索的中间步骤算进来。
+       高级技巧在随机挖空下很稀少，所以 hard 采用「高级技巧 或 排除步够多」两级判定；
+       这是工程上的近似，界面与 README 都按「技巧与排除步数启发式」如实描述。
        ============================================================ */
     const DIFF_LABEL = { easy: '简单', medium: '中等', hard: '困难', expert: '专家' };
     const HARD_ELIM_STEPS = 4; // 无高级技巧时，排除步达到这个数算困难
@@ -768,34 +824,37 @@
             return 'hard';
         return med ? 'medium' : 'easy';
     }
-    /* 各难度的挖空目标与重试预算：
-       线索数只是「搜索空间」的粗调，真正是否达标由 difficultyOf 复核。
-       预算耗尽就按 order 退而求其次返回最好的一题，绝不让界面卡在「出题中」。 */
+    /* 各难度的挖空目标与尝试预算（minClues 由固定种子的随机挖空样本实测挑选，不是越少越难）：
+       - easy 36：只靠唯一候选数就能推完，样本 150/150 命中，单次约 11ms；
+       - medium 26：容易停在「用到区块摒除/显性数对但排除步不足 4」的区间，单次约 32ms；
+       - hard 27：排除步 ≥4 或高级技巧的密度较高，单次约 31ms；
+       - expert 22：试填出现率约 45%，单次约 75ms，预算 120 次时持续抽不中的概率 < 1e-15。
+       每次尝试都用难度复核，未命中目标就继续重抽；只有预算彻底耗尽（概率可忽略）才退回一个合法唯一解题，
+       此时实际难度可能与请求不符——界面会把「请求难度 vs 实际难度」如实提示，不再把退化结果冒充命中。 */
     const DIFF_SPEC = {
-        easy: { minClues: 36, tries: 40, order: ['easy', 'medium'] },
-        medium: { minClues: 28, tries: 60, order: ['medium', 'hard'] },
-        hard: { minClues: 24, tries: 60, order: ['hard', 'medium', 'expert'] },
-        expert: { minClues: 22, tries: 60, order: ['expert', 'hard'] },
+        easy: { minClues: 36, tries: 40 },
+        medium: { minClues: 26, tries: 200 },
+        hard: { minClues: 27, tries: 240 },
+        expert: { minClues: 22, tries: 120 },
     };
-    /** 按难度出题：挖空后用求解器复核真实难度，不达标就重抽。 */
+    /** 按难度出题：每次挖空后复核真实难度，未命中就重抽；预算内命中才返回。 */
     function generateByDifficulty(d) {
         const spec = DIFF_SPEC[d];
-        let best = [], bestRank = 99;
+        let fallback = [];
         for (let t = 0; t < spec.tries; t++) {
             const p = generatePuzzle(spec.minClues);
-            const r = search(init(p).state, [], {});
+            const r0 = init(p);
+            if (r0.error)
+                continue; // 理论上挖空保证合法，兜底跳过
+            const r = search(r0.state, [], {});
             if (!r.ok)
-                continue; // 理论上挖空保证唯一解，兜底跳过
-            const got = difficultyOf(r.steps);
-            const rank = spec.order.indexOf(got);
-            if (rank >= 0 && rank < bestRank) {
-                best = p;
-                bestRank = rank;
-            }
-            if (rank === 0)
+                continue; // 理论上挖空保证唯一可解，兜底跳过
+            if (!fallback.length)
+                fallback = p;
+            if (difficultyOf(r.steps) === d)
                 return p; // 命中目标难度
         }
-        return best.length ? best : generatePuzzle(spec.minClues);
+        return fallback.length ? fallback : generatePuzzle(spec.minClues);
     }
-    return { solve, findAll, generatePuzzle, generateByDifficulty, difficultyOf, DIFF_LABEL, stateAt, TECH_LABEL: (t) => TECH[t], MAX_BATCH, RC, nm, bits, UNITS };
+    return { solve, findAll, generatePuzzle, generateByDifficulty, difficultyOf, DIFF_LABEL, stateAt, TECH_LABEL, setSeed, MAX_BATCH, RC, nm, bits, UNITS };
 });

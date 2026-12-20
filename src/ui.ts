@@ -19,13 +19,28 @@ const openMoves = new Set<string>();
 /* ---- HTML 转义：拼进 innerHTML 的动态文本必须经此处理 ----
    当前动态文本全部由求解器生成（数字、格名、中文说明），本身不含 HTML 特殊字符；
    转义属纵深防御——将来引入外部文本（如恢复粘贴载入）时不会形成注入点。
-   结构性模板与内部常量（TECHN、Sudoku.nm 等）无需转义。
-   入参按 unknown 接收并 String() 化：solver 新增技巧而 TECHN 忘记同步时
-   techLabel() 会返回 undefined，此处不应再抛错把整个 render 打断。 */
+   结构性模板与内部常量（Sudoku.TECH_LABEL、Sudoku.nm 等）无需转义。
+   入参按 unknown 接收并 String() 化：将来新增技巧而标签缺失时
+   也不会抛错把整个 render 打断。 */
 const esc = (s: unknown): string => String(s).replace(/[&<>"']/g, c =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' } as Record<string, string>)[c]);
 
 const bitsOf = Sudoku.bits;
+/* 参与「技巧统计」的键（stats 里还可能有 backtracks，不属于技巧） */
+const STAT_TECH: string[] = ['naked', 'hidden', 'locked', 'nakedSub', 'hiddenSub', 'xwing', 'guess'];
+
+/* 资源版本：index.html 用 dist/ui.js?v=N 加载本脚本，这里把同一个 v 传给 Worker；
+   Worker 内部再用自己的 location.search 去加载 dist/solver.js?v=N。
+   三者版本一致，就不会出现「新页面 + 旧缓存 Worker / 旧求解器」的错配。
+   取不到版本（如 Node 的 UI 接线测试）时留空，走原样的相对路径。 */
+const ASSET_VERSION: string = (() => {
+  try {
+    const s: any = (document as any).currentScript;
+    const m = s && s.src ? /[?&]v=([^&#]*)/.exec(String(s.src)) : null;
+    return m ? decodeURIComponent(m[1]) : '';
+  } catch (e) { return ''; }
+})();
+const workerUrl = (): string => 'dist/worker.js' + (ASSET_VERSION ? `?v=${encodeURIComponent(ASSET_VERSION)}` : '');
 
 /* ---- 求解任务调度：优先走 Web Worker（dist/worker.js），专家题不冻结界面 ----
    Worker 不可用（file:// 双击打开、脚本加载失败）时自动回退主线程同步执行——
@@ -34,15 +49,17 @@ const bitsOf = Sudoku.bits;
    异步等待期间谜面若被改动，过期结果按版本丢弃。
    任务一定以「成功回调」或 fail 回调结束：同步求解抛错、postMessage 投递失败、
    Worker 内异常回退重试再抛错，都由 settle() 兜住，保证调用方的 setBusy(false)
-   必定执行——否则按钮会永久停在禁用态、状态标签永远显示「求解中…」。 */
+   必定执行——否则按钮会永久停在禁用态、状态标签永远显示「求解中…」。
+   取消不是只把结果扔掉：abortInFlight() 会清空 pending、真正 terminate 旧 Worker 并换新实例，
+   否则旧计算仍占着后台线程、新任务排在它后面，迟到的旧回调还可能清掉新任务的忙碌锁。 */
 type SolveMsg = { type: 'solve'; given: number[]; mode: 'fast' | 'teach' };
 type TaskMsg = SolveMsg | { type: 'generate'; difficulty: Difficulty };
 interface PendingTask { msg: TaskMsg; fn: (data: any) => void; fail: (err: unknown) => void }
 
 let worker: Worker | null = null, workerBroken = false, taskId = 0, busy = false, epoch = 0;
 const pending: Map<number, PendingTask> = new Map();
-try { worker = new Worker('dist/worker.js'); }
-catch (e) { workerBroken = true; console.warn('[worker] 不可用，改为主线程同步求解：' + (e as Error).message); }
+/* 出题时用户点的难度：仅用于诊断面板对比「请求难度 vs 实际难度」，手输/换题/清空即失效 */
+let askedDiff: Difficulty | null = null;
 
 const runSync = (msg: TaskMsg): any =>
   msg.type === 'solve' ? Sudoku.solve(msg.given, { mode: msg.mode }) : Sudoku.generateByDifficulty(msg.difficulty);
@@ -67,22 +84,44 @@ function runTask(msg: TaskMsg, fn: (data: any) => void, fail: (err: unknown) => 
 function setBusy(on: boolean): void {   // 任务在途：禁用会触发新任务的按钮，防重复提交；同时显隐取消按钮
   busy = on;
   $('#bSolve').disabled = on;
-  $('#bCancel').hidden = !on;
+  $('#bClr').disabled = on;             // 忙时清空会留下「盘面已空但仍在等旧任务」的半状态：等任务结束或先取消
+  $('#cMode').disabled = on;            // 忙时切粒度不会重算在途任务：禁用，回调里还有一道校验
   (document.querySelectorAll('[data-gen]') as NodeListOf<HTMLElement>).forEach((b: any) => { b.disabled = on; });
+  (document.querySelectorAll('#pad button') as NodeListOf<HTMLElement>).forEach((b: any) => { b.disabled = on; });
+  $('#bCancel').hidden = !on;
 }
 
-if (worker) {
-  worker.onmessage = (e: MessageEvent): void => {
+function attachWorker(w: Worker): void {
+  w.onmessage = (e: MessageEvent): void => {
     const p = pending.get(e.data.id);
     if (p) { pending.delete(e.data.id); try { p.fn(e.data.data); } catch (err) { p.fail(err); } }
   };
-  worker.onerror = (e: ErrorEvent): void => {   // 脚本 404 / 被 CSP 拦截 / Worker 内求解抛错
+  w.onerror = (e: ErrorEvent): void => {   // 脚本 404 / 被 CSP 拦截 / Worker 内求解抛错
+    if (w !== worker) return;                // 已被替换/弃用的旧 Worker 的迟到事件：忽略
     console.warn('[worker] 运行失败，改为主线程同步求解：' + (e.message || e.type));
-    workerBroken = true; worker = null;        // 一次性退回同步路径，不反复重试坏掉的 Worker
+    workerBroken = true; worker = null;    // 一次性退回同步路径，不反复重试坏掉的 Worker
+    w.onmessage = null; w.onerror = null;
+    try { w.terminate(); } catch (err) { /* 某些测试假 Worker 无 terminate */ }
     const tasks = [...pending.values()];
     pending.clear();
     for (const t of tasks) settle(t);
   };
+}
+
+function createWorker(): Worker | null {
+  try { const w = new Worker(workerUrl()); attachWorker(w); return w; }
+  catch (e) { workerBroken = true; console.warn('[worker] 不可用，改为主线程同步求解：' + (e as Error).message); return null; }
+}
+worker = createWorker();
+
+/* 放弃所有在途任务：丢结果 + 终止旧线程 + 重建干净 Worker（已降级同步则保持降级） */
+function abortInFlight(): void {
+  pending.clear();
+  if (!worker) return;
+  const old = worker; worker = null;
+  old.onmessage = null; old.onerror = null;
+  try { old.terminate(); } catch (e) { /* 假 Worker 可能没有 terminate */ }
+  if (!workerBroken) worker = createWorker();
 }
 
 /* ---- 棋盘渲染（节点只建一次，之后只更新类名与内容） ---- */
@@ -114,6 +153,7 @@ function buildBoard(): void {
    cur 夹在新表长度内：切模式后不会停在不存在的步号上。 ---- */
 function applySteps(data: any): void {
   steps = data.steps || [];
+  openMoves.clear();                              // 折叠状态属于上一份步骤表：换题/重算后一律从「只展开第一条」开始
   // 推理步数由求解器直接给出（res.batches＝fast 表长度）：teach 拆分后贴在一起的单格步同属一次推理。
   // 旧版在此逐 k 重放 stateAt 反推批次是 O(n²)，步数多了会顿；老数据无 batches 时退回有步数即 1。
   teachBatchSteps = typeof data.batches === 'number' ? data.batches : (steps.length ? 1 : 0);
@@ -194,21 +234,20 @@ function render(): void {
   renderReason(); renderSteps();
 }
 
-const TECHN: Record<string, string> = { naked: '唯一候选数', hidden: '行/列/宫唯一', locked: '区块摒除',
-                nakedSub: '显性三数组', hiddenSub: '隐性三数组', xwing: 'X-Wing',
-                guess: '试填（非唯一）', mixed: '混合' };
-
+/* 技巧中文名统一由求解器导出（TECH_LABEL），UI 不再维护第二张表：
+   数对/三数组按步骤自带的 k 精确显示，避免「步骤条写三数组、理由里写数对」。 */
 function techLabel(st: Step): string {
-  if (st.kind === 'elim' || st.tech !== 'mixed') return TECHN[st.tech];   // mixed 只出现在填数步
+  if (st.kind === 'elim') return Sudoku.TECH_LABEL(st.tech, st.k);      // mixed 只出现在填数步
+  if (st.tech !== 'mixed') return Sudoku.TECH_LABEL(st.tech);
   const c: Record<string, number> = {};
   for (const mv of st.moves) c[mv.tech] = (c[mv.tech] || 0) + 1;
-  return Object.keys(c).map(t => `${TECHN[t]}×${c[t]}`).join('、');
+  return Object.keys(c).map(t => `${Sudoku.TECH_LABEL(t)}×${c[t]}`).join('、');
 }
 
 function moveHead(mv: Move, showIdx: boolean, k = 0, stepSize = 0): string {
   const isG = mv.tech === 'guess';
   const idx = showIdx ? `<span class="idx">${k + 1}</span>` : '';
-  const tag = showIdx ? `<span class="tech${isG ? ' guess' : ''}">${TECHN[mv.tech]}</span>` : '';
+  const tag = showIdx ? `<span class="tech${isG ? ' guess' : ''}">${esc(Sudoku.TECH_LABEL(mv.tech))}</span>` : '';
   const n = stepSize > 1 ? `<span class="ncell">${stepSize} 格</span>` : '';
   return `<div class="mvh">${idx}${tag}${n}<span class="pos">${Sudoku.nm(mv.i)}</span> → <span class="val${isG ? ' g' : ''}">${mv.v}</span></div>`;
 }
@@ -233,9 +272,11 @@ function renderReason(): void {
   if (!steps.length) { box.innerHTML = '<div class="t">—</div>暂无步骤'; idx.textContent = ''; return; }
   if (cur === 0) { box.innerHTML = '<div class="t">—</div>已回到初始谜面，点「下一步」开始逐步推理。'; idx.textContent = ''; return; }
   const st = steps[cur - 1];
+  const roundTag = typeof st.round === 'number'
+    ? `<span class="rnd" title="原始推理步骤表里的第 ${st.round} 步；同号的连续多步是同一次推理拆出的">第 ${st.round} 次推理</span>` : '';
   idx.textContent = st.kind === 'place' && st.moves.length > 1
     ? `第 ${cur} / ${steps.length} 步 · 本步 ${st.moves.length} 格`
-    : `第 ${cur} / ${steps.length} 步`;
+    : `第 ${cur} / ${steps.length} 步` + (typeof st.round === 'number' ? ` · 第 ${st.round} 次推理` : '');
   if (st.kind === 'place' && st.moves.length > 1) {
     box.innerHTML = `<div class="t"><span class="tech">本步 ${st.moves.length} 格</span>${esc(techLabel(st))}</div>` +
       moveList(st, cur - 1) + legend();
@@ -244,11 +285,11 @@ function renderReason(): void {
   }
   if (st.kind === 'place') {
     const mv = st.moves[0];
-    box.innerHTML = `<div class="t">${moveHead(mv, false)}</div>${esc(mv.reason).replace(/\n/g, '<br>')}` + legend();
+    box.innerHTML = `<div class="t">${roundTag}${moveHead(mv, false)}</div>${esc(mv.reason).replace(/\n/g, '<br>')}` + legend();
     return;
   }
-  const head = `<span class="tech">${esc(TECHN[st.tech])}</span><span class="pos">${st.cells.map(Sudoku.nm).join('、')}</span> 排除 <span class="val g">{${bitsOf(st.mask).join(',')}}</span>`;
-  box.innerHTML = `<div class="t">${head}</div>${esc(st.reason).replace(/\n/g, '<br>')}` + legend();
+  const head = `<span class="tech">${esc(techLabel(st))}</span><span class="pos">${st.cells.map(Sudoku.nm).join('、')}</span> 排除 <span class="val g">{${bitsOf(st.mask).join(',')}}</span>`;
+  box.innerHTML = `<div class="t">${roundTag}${head}</div>${esc(st.reason).replace(/\n/g, '<br>')}` + legend();
 }
 
 function stepText(st: Step): string {
@@ -284,7 +325,8 @@ function renderSteps(): void {
     const isG = s.kind === 'place' && s.moves.every(m => m.tech === 'guess');
     const k = s.kind === 'elim' ? 'e' : isG ? 'g' : s.tech === 'mixed' ? 'm' : '';
     const ncell = s.kind === 'place' && s.moves.length > 1 ? `<span class="nc">${s.moves.length}格</span>` : '';
-    return `<li class="${k} ${on ? 'on' : ''} ${past ? 'past' : ''}" data-n="${n}"><span class="n">${n}</span><span class="k">${esc(techLabel(s))}</span>${ncell}<span class="x">${esc(stepText(s))}</span></li>`;
+    const round = typeof s.round === 'number' ? `<span class="rnd" title="同属第 ${s.round} 次推理">#${s.round}</span>` : '';
+    return `<li class="${k} ${on ? 'on' : ''} ${past ? 'past' : ''}" data-n="${n}"${typeof s.round === 'number' ? ` data-round="${s.round}"` : ''}><span class="n">${n}</span>${round}<span class="k">${esc(techLabel(s))}</span>${ncell}<span class="x">${esc(stepText(s))}</span></li>`;
   }).join('') + '</ol>';
   const on = el.querySelector('li.on'); if (on) on.scrollIntoView({ block: 'nearest' });
   el.querySelectorAll('li').forEach((li: any) => li.onclick = () => { stop(); cur = +li.dataset.n; render(); });
@@ -301,12 +343,12 @@ function setState(t: string, cls?: string): void {   // cls: ok / err / warn，�
 
 function doSolve(): void {
   if (busy) return;                              // 已有任务在途，忽略重复触发
-  stop(); cur = 0; steps = []; teachBatchSteps = 0;   // 清干净：否则上一次的「推理步数」会残留到本次诊断里
+  stop(); cur = 0; steps = []; teachBatchSteps = 0; openMoves.clear();   // 清干净：否则上一次的「推理步数」会残留到本次诊断里
   const ep = epoch;                              // 记下谜面版本：等待期间谜面变了就丢弃结果
   setBusy(true); setState('求解中…');
   runTask({ type: 'solve', given, mode: stepMode ? 'teach' : 'fast' }, (res: SolveResult) => {
+    if (ep !== epoch) return;                     // 过期结果：先判版本再动任何界面（不能先 setBusy(false)，否则会解开新任务的忙碌锁）
     setBusy(false);
-    if (ep !== epoch) return;                     // 过期结果：谜面已被修改，等用户重新求解
     const clues = given.filter(Boolean).length;
     let h = row('info', `已知数字 <b>${clues}</b> 个，空格 <b>${81 - clues}</b> 个`);
     if (res.status === 'invalid') { setState('题目有误', 'err'); diag(h + row('bad', '❌ ' + esc(res.msg))); render(); return; }
@@ -314,23 +356,28 @@ function doSolve(): void {
     if (res.status === 'multi') { setState('多解', 'err'); diag(h + row('bad', '❌ ' + esc(res.msg).replace(/\n/g, '<br>'))
       + row('info', '需先补充已知数字使其唯一，才能给出确定步骤。')); render(); return; }
     applySteps(res);                               // 关键：把求解结果接到回放用的步骤表
+    const actualDiff = Sudoku.difficultyOf(res.steps);
     h += row('ok', '✅ 唯一解（已验证解的数量 = 1）');
-    h += row('info', `难度评级：<b>${Sudoku.DIFF_LABEL[Sudoku.difficultyOf(res.steps)]}</b>（按解这题实际用到的最高技巧判定，不是线索数）`);
-    if (res.guesses) h += row('warn', `⚠ 含 <b>${res.guesses}</b> 步试填（逻辑推理已无法推进），这些步已标黄，不具备唯一性。`);
-    else h += row('ok', '全程仅用唯一性逻辑推理，无需试填。');
-    if (res.backtracks) h += row('info', `求解时发生 ${res.backtracks} 次试错回溯（未在步骤表中显示）。`);
-    const t = res.stats || {};
-    h += row('info', '技巧统计：' + (Object.keys(TECHN).filter(k => t[k]).map(k => `${TECHN[k]}×${t[k]}`).join('，') || '无'));
-    if (!steps.length) h += row('warn', '题目已填满，无需推理。');
-    else if (stepMode && teachBatchSteps && steps.length > teachBatchSteps)
-      h += row('info', `讲解模式：一步一格，共 ${steps.length} 步；每步左上角的「第 N 步」标注同属第 N 次推理。`);
+    if (steps.length) {
+      h += row('info', `难度评级：<b>${Sudoku.DIFF_LABEL[actualDiff]}</b>（本工具按解题实际用到的技巧与排除步数启发式判定，不是线索数）`);
+      // 出题器预算内未命中目标难度时会退回一道合法唯一解题：如实告知，不把实际难度冒充成所点按钮的难度
+      if (askedDiff && askedDiff !== actualDiff)
+        h += row('warn', `⚠ 本次请求的是「${Sudoku.DIFF_LABEL[askedDiff]}」，但出题器在预算内没有找到该难度，实际为「${Sudoku.DIFF_LABEL[actualDiff]}」；可以再点一次「随机出题」。`);
+      if (res.guesses) h += row('warn', `⚠ 含 <b>${res.guesses}</b> 步试填（逻辑推理已无法推进），这些步已标黄，不具备唯一性。`);
+      else h += row('ok', '全程仅用唯一性逻辑推理，无需试填。');
+      if (res.backtracks) h += row('info', `求解时发生 ${res.backtracks} 次试错回溯（未在步骤表中显示）。`);
+      const t = res.stats || {};
+      h += row('info', '技巧统计（仅最终走通的步骤）：' + (STAT_TECH.filter(k => t[k]).map(k => `${Sudoku.TECH_LABEL(k)}×${t[k]}`).join('，') || '无'));
+      if (stepMode && teachBatchSteps)
+        h += row('info', `讲解模式：一步一格，共 ${steps.length} 步（原始推理 ${teachBatchSteps} 次）；带「第 N 次推理」徽标的步同属原始步骤表的第 N 次推理。`);
+    } else h += row('info', '盘面已经填满，无需推理。');
     diag(h);
     setState(`共 ${steps.length} 步${res.guesses ? '（含试填）' : ''}`,
              steps.length === 0 ? '' : res.guesses ? 'warn' : 'ok');
     render();
   }, (err) => {                                // 求解抛错：恢复可交互状态并如实报错
+    if (ep !== epoch) return;                     // 取消后的迟到失败不覆盖界面（与成功回调同规则），也不能动新任务的 busy
     setBusy(false);
-    if (ep !== epoch) return;                     // 取消后的迟到失败不覆盖界面（与成功回调同规则）
     setState('求解失败', 'err');
     diag(row('bad', '❌ 求解出错：' + esc(err instanceof Error ? err.message : err)));
   });
@@ -350,7 +397,7 @@ function play(): void {
 /* ---- 键盘 / 按钮 ---- */
 function editGiven(i: number, v: number): boolean {   // 键盘与数字键盘共用，避免两条路径行为不一致
   if (busy) return false;   // 任务在途时忽略改谜面：否则刚填的数字会被同批在途的出题结果静默覆盖
-  stop(); epoch++; given[i] = v; steps = []; cur = 0; teachBatchSteps = 0;
+  stop(); epoch++; given[i] = v; steps = []; cur = 0; teachBatchSteps = 0; openMoves.clear(); askedDiff = null;
   setState('未解题');
   diag(row('info', '已修改谜面，点「求解」重新生成步骤。'));
   return true;
@@ -360,7 +407,7 @@ pad.innerHTML = D.map(d => `<button data-d="${d}">${d === '0' ? '清除' : d}</b
 pad.querySelectorAll('button').forEach((b: any) => b.onclick = () => {
   if (editGiven(sel, +b.dataset.d)) { sel = (sel + 1) % 81; render(); }   // 未写入（任务在途）则光标不前进
 });
-$('#bSolve').onclick = doSolve;
+$('#bSolve').onclick = () => { askedDiff = null; doSolve(); };   // 手动重新求解不再沿用上一次「随机出题」的请求难度
 $('#bFirst').onclick = () => { stop(); goto(0); };
 $('#bPrev').onclick = () => { stop(); goto(cur - 1); };
 $('#bNext').onclick = () => { stop(); goto(cur + 1); };
@@ -372,6 +419,7 @@ $('#cElims').onchange = (e: any) => { showElims = e.target.checked; renderSteps(
 /* 换讲解粒度：已求解的盘面直接重算一份步骤表，不必让用户再点一次「求解」。
    重算走同一条 runTask（Worker 或同步回退），epoch 未变，过期结果仍按版本丢弃。 */
 $('#cMode').onchange = (e: any) => {
+  if (busy) { e.target.checked = stepMode; return; }   // 在途任务按旧粒度计算：忙时忽略切换（控件本身已 disabled），避免结果与勾选不符
   stepMode = e.target.checked;
   openMoves.clear();
   if (steps.length) doSolve(); else render();
@@ -381,30 +429,33 @@ $('#bExpand').onclick = () => {
   if (!st || st.kind !== 'place' || st.moves.length < 2) return;   // 只对批量步有意义
   const n = st.moves.length;
   const expanded = st.moves.every((_, k) => openMoves.has(`${cur - 1}:${k}`));
-  if (expanded) openMoves.clear();                                 // 收起 = 恢复「只展开第一条」
+  if (expanded) for (let k = 0; k < n; k++) openMoves.delete(`${cur - 1}:${k}`);   // 只收起本步，保留其它步的展开状态
   else for (let k = 0; k < n; k++) openMoves.add(`${cur - 1}:${k}`);
   renderReason();
 };
-$('#bCancel').onclick = () => {   // 取消在途任务：版本号+1 让迟到的 Worker 结果自动丢弃（各回调均有 epoch 守卫）
+$('#bCancel').onclick = () => {   // 取消在途任务：epoch+1 丢弃迟到结果；同时真正终止并重建 Worker，新任务不必排在旧计算后面
   if (!busy) return;
-  stop(); epoch++; setBusy(false); setState('已取消');
+  stop(); epoch++; abortInFlight(); setBusy(false); setState('已取消');
   diag(row('info', '已取消当前任务。可重新求解，或点随机出题换一题。')); render();
 };
-$('#bClr').onclick = () => { stop(); epoch++; given = new Array(81).fill(0); steps = []; cur = 0; sel = 40; teachBatchSteps = 0;
+$('#bClr').onclick = () => {
+  if (busy) return;                               // 忙时禁用（setBusy），这里再兜一层：避免盘面已清空却还要等旧任务的半状态
+  stop(); epoch++; given = new Array(81).fill(0); steps = []; cur = 0; sel = 40; teachBatchSteps = 0; openMoves.clear(); askedDiff = null;
   setState('未解题');
-  diag(row('info', '空白盘面，点数字键填入已知数字。')); render(); };
+  diag(row('info', '空白盘面，点数字键填入已知数字。')); render();
+};
 (document.querySelectorAll('[data-gen]') as NodeListOf<HTMLElement>).forEach(b => b.onclick = () => {
   if (busy) return;                               // 出题中/求解中，忽略重复点击
-  stop(); steps = []; cur = 0; epoch++; teachBatchSteps = 0;   // 换题使在途求解结果失效
-  const ep = epoch;
+  stop(); steps = []; cur = 0; epoch++; teachBatchSteps = 0; openMoves.clear(); askedDiff = null;   // 换题使在途求解结果失效
+  const ep = epoch, want = b.dataset.gen as Difficulty;
   setBusy(true); setState('出题中…');
-  runTask({ type: 'generate', difficulty: b.dataset.gen as Difficulty }, (p: number[]) => {
+  runTask({ type: 'generate', difficulty: want }, (p: number[]) => {
+    if (ep !== epoch) return;                     // 等待期间谜面已变：先判版本再动界面，不能先 setBusy(false)
     setBusy(false);
-    if (ep !== epoch) return;                     // 等待期间用户清空/改过谜面：丢弃本次出题，不覆盖用户操作
-    given = p; doSolve();
+    given = p; askedDiff = want; doSolve();
   }, (err) => {
+    if (ep !== epoch) return;                     // 取消后的迟到失败不覆盖界面，也不动新任务的 busy
     setBusy(false);
-    if (ep !== epoch) return;                     // 取消后的迟到失败不覆盖界面
     setState('出题失败', 'err');
     diag(row('bad', '❌ 出题出错：' + esc(err instanceof Error ? err.message : err)));
   });
@@ -412,8 +463,19 @@ $('#bClr').onclick = () => { stop(); epoch++; given = new Array(81).fill(0); ste
 
 const focusSel = (): void => { const c = cellEls[sel]; if (c) c.el.focus(); };   // 有格才聚焦：首屏 render 前 cellEls 为空
 addEventListener('keydown', (e: KeyboardEvent) => {
-  const tgt = e.target as unknown as { tagName: string; type: string };
-  if (tgt.tagName === 'INPUT') return;           // 滑杆等控件交给它自己处理
+  if ((e as any).isComposing) return;              // 输入法组字中的按键不当作快捷键
+  const tgt = (e.target || {}) as any;
+  const tag = String(tgt.tagName || '').toUpperCase();
+  // 输入控件完全交还给浏览器（数字键/方向键/空格用于输入、调滑杆、勾选复选框）
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tgt.isContentEditable) return;
+  // Enter/空格是按钮、链接、<summary> 的原生激活键：焦点在它们上面时必须放行，
+  // 不能再被全局快捷键 preventDefault 掉（否则键盘用户无法求解/出题/展开理由）。
+  if (e.key === 'Enter' || e.key === ' ') {
+    let nativeControl = tag === 'BUTTON' || tag === 'A' || tag === 'SUMMARY';
+    if (!nativeControl && typeof tgt.closest === 'function')
+      nativeControl = !!tgt.closest('button,a,summary,[role="button"],[role="link"],[role="tab"]');
+    if (nativeControl) return;
+  }
   const r = (sel / 9 | 0), c = sel % 9;
   if (e.key === 'ArrowUp') { sel = ((r + 8) % 9) * 9 + c; e.preventDefault(); focusSel(); }
   else if (e.key === 'ArrowDown') { sel = ((r + 1) % 9) * 9 + c; e.preventDefault(); focusSel(); }
@@ -429,4 +491,4 @@ addEventListener('keydown', (e: KeyboardEvent) => {
 });
 
 render();
-diag('<div class="s info"><span class="dot"></span><span>点「随机题」载入，或在格中输入已知数字后点「求解」。</span></div>');
+diag('<div class="s info"><span class="dot"></span><span>点「随机出题」选难度，或在格中输入已知数字后点「求解」。</span></div>');
